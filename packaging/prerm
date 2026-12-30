@@ -1,0 +1,6 @@
+#!/bin/sh
+# Removes the app from the home screen. Not needed when it’s being upgraded.
+if [ "$1" = remove ]; then
+	uicache -u @APP@ || true
+fi
+exit 0

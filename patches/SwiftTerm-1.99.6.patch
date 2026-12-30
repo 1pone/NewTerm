@@ -1,0 +1,273 @@
+diff --git a/Sources/SwiftTerm/Apple/AppleTerminalView.swift b/Sources/SwiftTerm/Apple/AppleTerminalView.swift
+index 71007c3..0277f9c 100644
+--- a/Sources/SwiftTerm/Apple/AppleTerminalView.swift
++++ b/Sources/SwiftTerm/Apple/AppleTerminalView.swift
+@@ -5133,6 +5133,13 @@ extension TerminalView {
+         outputGeneration.withLock { $0 &+= 1 }
+     }
+ 
++    /// Limits how often terminal output is drawn. 0 uses the rate of the display.
++    /// Has no effect on macOS.
++    @objc public var preferredFramesPerSecond: Int {
++        get { frameDriver?.preferredFramesPerSecond ?? 0 }
++        set { frameDriver?.preferredFramesPerSecond = newValue }
++    }
++
+     func setupFrameDriver () {
+         let driver = FrameDriver(signal: frameSignal)
+         driver.onTick = { [weak self] in
+diff --git a/Sources/SwiftTerm/Apple/FrameDriver.swift b/Sources/SwiftTerm/Apple/FrameDriver.swift
+index 9bb4437..6669cd9 100644
+--- a/Sources/SwiftTerm/Apple/FrameDriver.swift
++++ b/Sources/SwiftTerm/Apple/FrameDriver.swift
+@@ -225,6 +225,11 @@ private protocol FrameDisplayLinkBackend: AnyObject {
+     func start()
+     func stop()
+     func invalidate()
++    func setPreferredFramesPerSecond(_ framesPerSecond: Int)
++}
++
++extension FrameDisplayLinkBackend {
++    func setPreferredFramesPerSecond(_ framesPerSecond: Int) {}
+ }
+ 
+ #if os(macOS)
+@@ -277,6 +282,17 @@ private final class MobileFrameDisplayLinkBackend: FrameDisplayLinkBackend {
+     func invalidate() {
+         link.invalidate()
+     }
++
++    func setPreferredFramesPerSecond(_ framesPerSecond: Int) {
++        guard #available(iOS 15.0, tvOS 15.0, *) else {
++            link.preferredFramesPerSecond = framesPerSecond
++            return
++        }
++        let rate = Float(max(0, framesPerSecond))
++        link.preferredFrameRateRange = rate == 0
++            ? .default
++            : CAFrameRateRange(minimum: min(rate, 10), maximum: rate, preferred: rate)
++    }
+ }
+ #endif
+ 
+@@ -374,6 +390,10 @@ final class FrameDriver {
+         signal.requestShutdown()
+     }
+ 
++    var preferredFramesPerSecond = 0 {
++        didSet { displayLinkBackend?.setPreferredFramesPerSecond(preferredFramesPerSecond) }
++    }
++
+     private func configureSignal(_ signal: FrameDriverSignal) {
+         signal.configure { [weak self] in
+             guard let self else { return }
+diff --git a/Sources/SwiftTerm/Apple/Metal/MetalTerminalRenderer.swift b/Sources/SwiftTerm/Apple/Metal/MetalTerminalRenderer.swift
+index e89dc4a..3431dc5 100644
+--- a/Sources/SwiftTerm/Apple/Metal/MetalTerminalRenderer.swift
++++ b/Sources/SwiftTerm/Apple/Metal/MetalTerminalRenderer.swift
+@@ -671,7 +671,6 @@ struct CacheSignature: Hashable {
+     let fontSize: Double
+     let fontCascadeSignature: UInt64
+     let isAltBuffer: Bool
+-    let kittyStamp: KittyCacheStamp
+     let bidiHostPolicy: BidiHostPolicy
+     let attributeContextIdentity: UInt64
+     let glyphFallbackIdentity: UInt64
+@@ -1120,6 +1119,8 @@ final class MetalTerminalRenderer {
+     /// Keyed by the identity of the buffer line each visible row shows.
+     private var rowCache: [ObjectIdentifier: RowCacheEntry] = [:]
+     private var cacheSignature: CacheSignature?
++    /// The images that the rows in `rowCache` were placed with.
++    private var placedKittyStamp: KittyCacheStamp?
+     private var atlasInvalidatedDuringBuild = false
+     private let redrawState: MetalRedrawState
+     private let cursorBlinkController: MetalCursorBlinkController
+@@ -1787,7 +1788,6 @@ final class MetalTerminalRenderer {
+                                        fontSize: Double(context.fonts.normal.pointSize),
+                                        fontCascadeSignature: context.fonts.cascadeSignature,
+                                        isAltBuffer: snapshot.isAltBuffer,
+-                                       kittyStamp: kittyStamp,
+                                        bidiHostPolicy: context.bidiHostPolicy,
+                                        attributeContextIdentity: context.identity,
+                                        glyphFallbackIdentity: context.glyphFallbackProvider?.cacheIdentity ?? 0,
+@@ -1823,6 +1823,10 @@ final class MetalTerminalRenderer {
+             rowCache.removeAll()
+             cacheSignature = signature
+         }
++        // Images are part of a row's placement, not of its prepared text. So
++        // when only they changed, the text does not need to be shaped again.
++        let imagesChanged = placedKittyStamp != kittyStamp
++        placedKittyStamp = kittyStamp
+ 
+         var rows: [RowDrawBuffers] = []
+         var frameData: FrameDrawData?
+@@ -1863,9 +1867,9 @@ final class MetalTerminalRenderer {
+                 let needsPlacement: Bool
+                 switch bufferingMode {
+                 case .perRowPersistent:
+-                    needsPlacement = moved || cached.buffers == nil
++                    needsPlacement = moved || imagesChanged || cached.buffers == nil
+                 case .perFrameAggregated:
+-                    needsPlacement = moved || cached.data == nil
++                    needsPlacement = moved || imagesChanged || cached.data == nil
+                 }
+                 if needsPlacement {
+                     let placeInterval = Profiling.begin(.metalRowPlace)
+@@ -3882,14 +3886,16 @@ final class MetalTerminalRenderer {
+         return (buffer, count)
+     }
+ 
+-    private func makeImageDrawBuffers(_ draws: [ImageDraw]) -> [ImageDrawBuffer] {
++    private func makeImageDrawBuffers(_ draws: [ImageDraw],
++                                      reusing previous: [ImageDrawBuffer]?) -> [ImageDrawBuffer] {
+         guard !draws.isEmpty else {
+             return []
+         }
+         var result: [ImageDrawBuffer] = []
+         result.reserveCapacity(draws.count)
+-        for draw in draws {
+-            let (buffer, count) = makeStaticBuffer(draw.vertices)
++        for (index, draw) in draws.enumerated() {
++            let reusable = previous.flatMap { index < $0.count ? $0[index].buffer : nil }
++            let (buffer, count) = makeStaticBuffer(draw.vertices, reusing: reusable)
+             guard let buffer, count > 0 else {
+                 continue
+             }
+@@ -3942,11 +3948,16 @@ final class MetalTerminalRenderer {
+                               decorationBuffer: decorationBuffer,
+                               decorationCount: decorationCount,
+                               belowBackgroundImageBuffers: makeImageDrawBuffers(
+-                                data.belowBackgroundImageDraws),
+-                              underImageBuffers: makeImageDrawBuffers(data.underImageDraws),
+-                              placeholderImageBuffers: makeImageDrawBuffers(data.placeholderImageDraws),
+-                              overImageBuffers: makeImageDrawBuffers(data.overImageDraws),
+-                              otherImageBuffers: makeImageDrawBuffers(data.otherImageDraws))
++                                data.belowBackgroundImageDraws,
++                                reusing: previous?.belowBackgroundImageBuffers),
++                              underImageBuffers: makeImageDrawBuffers(data.underImageDraws,
++                                                                      reusing: previous?.underImageBuffers),
++                              placeholderImageBuffers: makeImageDrawBuffers(data.placeholderImageDraws,
++                                                                      reusing: previous?.placeholderImageBuffers),
++                              overImageBuffers: makeImageDrawBuffers(data.overImageDraws,
++                                                                      reusing: previous?.overImageBuffers),
++                              otherImageBuffers: makeImageDrawBuffers(data.otherImageDraws,
++                                                                      reusing: previous?.otherImageBuffers))
+     }
+ 
+     private func drawCellBuffer<T>(_ cells: [T],
+@@ -4473,28 +4484,35 @@ final class MetalTerminalRenderer {
+         let flipHeight = height ?? 0
+         let canFlip = flipVertically && flipWidth > 0 && flipHeight > 1
+             && flipWidth * flipHeight * 4 == bytes.count
+-        var result = canFlip
+-            ? [UInt8](repeating: 0, count: bytes.count)
+-            : bytes
+-        var index = 0
+-        let rowBytes = flipWidth * 4
+-        while index + 3 < bytes.count {
+-            let destination: Int
+-            if canFlip {
+-                let row = index / rowBytes
+-                let columnByte = index % rowBytes
+-                destination = (flipHeight - 1 - row) * rowBytes + columnByte
+-            } else {
+-                destination = index
++        let rowBytes = canFlip ? flipWidth * 4 : bytes.count
++        let rows = rowBytes > 0 ? bytes.count / rowBytes : 0
++        return [UInt8](unsafeUninitializedCapacity: bytes.count) { output, count in
++            bytes.withUnsafeBufferPointer { input in
++                guard let source = input.baseAddress, let result = output.baseAddress else { return }
++                for row in 0..<rows {
++                    let from = source + row * rowBytes
++                    let to = result + (canFlip ? rows - 1 - row : row) * rowBytes
++                    // Written so that the compiler can use vector instructions.
++                    // (x + 1 + (x >> 8)) >> 8 is x / 255 for all products of two bytes.
++                    for pixel in 0..<(rowBytes / 4) {
++                        let index = pixel &* 4
++                        let alpha = UInt32(from[index &+ 3])
++                        let red = UInt32(from[index]) &* alpha &+ 127
++                        let green = UInt32(from[index &+ 1]) &* alpha &+ 127
++                        let blue = UInt32(from[index &+ 2]) &* alpha &+ 127
++                        to[index] = UInt8(truncatingIfNeeded: (red &+ 1 &+ (red >> 8)) >> 8)
++                        to[index &+ 1] = UInt8(truncatingIfNeeded: (green &+ 1 &+ (green >> 8)) >> 8)
++                        to[index &+ 2] = UInt8(truncatingIfNeeded: (blue &+ 1 &+ (blue >> 8)) >> 8)
++                        to[index &+ 3] = UInt8(truncatingIfNeeded: alpha)
++                    }
++                }
++                // Like before, bytes after the last whole pixel stay what they were.
++                for index in (bytes.count / 4 * 4)..<bytes.count {
++                    result[index] = source[index]
++                }
+             }
+-            let alpha = Int(bytes[index + 3])
+-            result[destination] = UInt8((Int(bytes[index]) * alpha + 127) / 255)
+-            result[destination + 1] = UInt8((Int(bytes[index + 1]) * alpha + 127) / 255)
+-            result[destination + 2] = UInt8((Int(bytes[index + 2]) * alpha + 127) / 255)
+-            result[destination + 3] = bytes[index + 3]
+-            index += 4
++            count = bytes.count
+         }
+-        return result
+     }
+ 
+     private func cgImage(from image: TTImage) -> CGImage? {
+diff --git a/Sources/SwiftTerm/KittyGraphics.swift b/Sources/SwiftTerm/KittyGraphics.swift
+index 5a9015f..f30df57 100644
+--- a/Sources/SwiftTerm/KittyGraphics.swift
++++ b/Sources/SwiftTerm/KittyGraphics.swift
+@@ -28,6 +28,9 @@ import Compression
+ #if canImport(CoreGraphics)
+ import CoreGraphics
+ #endif
++#if canImport(zlib)
++import zlib
++#endif
+ #if canImport(ImageIO)
+ import ImageIO
+ #endif
+@@ -2999,7 +3002,11 @@ extension Terminal {
+ 
+         let maximumCapacity = min(kittyMaxImageBytesLimit, max(0, limit))
+         guard maximumCapacity > 0 else { return nil }
+-        var capacity = min(maximumCapacity, max(64 * 1024, deflate.count * 2))
++        // The limit usually is the exact size of the image. Starting there avoids
++        // inflating large images several times until the buffer is big enough.
++        var capacity = maximumCapacity <= 32 * 1024 * 1024
++            ? maximumCapacity
++            : max(64 * 1024, min(maximumCapacity, deflate.count * 2))
+         while capacity > 0 {
+             var output = [UInt8](repeating: 0, count: capacity)
+             let outputCapacity = output.count
+@@ -3043,6 +3050,11 @@ extension Terminal {
+     }
+ 
+     private func kittyAdler32(_ bytes: [UInt8]) -> UInt32 {
++#if canImport(zlib)
++        return bytes.withUnsafeBufferPointer {
++            UInt32(truncatingIfNeeded: adler32_z(1, $0.baseAddress, $0.count))
++        }
++#else
+         let modulus: UInt32 = 65_521
+         var a: UInt32 = 1
+         var b: UInt32 = 0
+@@ -3051,6 +3063,7 @@ extension Terminal {
+             b = (b + a) % modulus
+         }
+         return (b << 16) | a
++#endif
+     }
+ }
+ 
+diff --git a/Sources/SwiftTerm/Terminal.swift b/Sources/SwiftTerm/Terminal.swift
+index 269cd43..c9f5b71 100644
+--- a/Sources/SwiftTerm/Terminal.swift
++++ b/Sources/SwiftTerm/Terminal.swift
+@@ -4999,6 +4999,8 @@ open class Terminal {
+                 buffer.linesTop = 0
+                 buffer.yBase = max (buffer.yBase - scrollBackSize, 0)
+                 buffer.yDisp = max (buffer.yDisp - scrollBackSize, 0)
++                // Views need to update the size of their scrollable area.
++                scrollPositionChanged ()
+             }
+             break;
+         default:

@@ -94,6 +94,14 @@ class TerminalSplitViewController: BaseTerminalSplitViewControllerChild {
 		NotificationCenter.default.removeObserver(self, name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
 	}
 
+	override func didMove(toParent parent: UIViewController?) {
+		super.didMove(toParent: parent)
+
+		if parent is TerminalSplitViewController {
+			additionalSafeAreaInsets = .zero
+		}
+	}
+
 	override func updateViewConstraints() {
 		super.updateViewConstraints()
 		updateConstraints()
@@ -182,6 +190,18 @@ class TerminalSplitViewController: BaseTerminalSplitViewControllerChild {
 		})
 	}
 
+	/// Ends the processes of all terminals. Not done in removeFromParent(), because that’s also called
+	/// when this split view moves into another one.
+	func closeTerminals() {
+		for viewController in viewControllers {
+			if let splitViewController = viewController as? TerminalSplitViewController {
+				splitViewController.closeTerminals()
+			} else {
+				viewController.removeFromParent()
+			}
+		}
+	}
+
 	func remove(viewController: UIViewController) {
 		guard let viewController = viewController as? BaseTerminalSplitViewControllerChild,
 					let index = viewControllers.firstIndex(where: { item in viewController == item }) else {
@@ -235,6 +255,11 @@ class TerminalSplitViewController: BaseTerminalSplitViewControllerChild {
 					let keyboardFrame = userInfo[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
 					let animationDuration = userInfo[UIResponder.keyboardAnimationDurationUserInfoKey] as? TimeInterval,
 					let curve = userInfo[UIResponder.keyboardAnimationCurveUserInfoKey] as? UInt else {
+			return
+		}
+
+		if parent is TerminalSplitViewController {
+			// The outermost split view already makes room for the keyboard.
 			return
 		}
 

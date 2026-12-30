@@ -14,3 +14,6 @@ Carthage/
 # Theos
 .theos
 packages/
+
+# scripts/build.sh
+/build/

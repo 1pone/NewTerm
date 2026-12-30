@@ -12,7 +12,8 @@ import os.log
 
 extension TerminalController {
 
-	public func iTermContent(source: Terminal, _ content: String) {
+	public func iTermContent(source: TerminalView, content: ArraySlice<UInt8>) {
+		let content = String(decoding: content, as: UTF8.self)
 		let scanner = Scanner(string: content)
 
 		let command = scanner.scanUpToString("=")
@@ -46,18 +47,16 @@ extension TerminalController {
 			logger.debug("Shell reports host \(self.user ?? "?")@\(self.hostname ?? "?")")
 
 		case "CurrentDir":
-			if isProcessTrusted(source: source) {
+			if isLocalhost {
 				_ = scanner.scanString("=")
 				if let currentDir = scanner.scanUpToString(";"),
 					 !currentDir.isEmpty {
 					currentWorkingDirectory = URL(fileURLWithPath: currentDir)
-					DispatchQueue.main.async {
-						self.delegate?.currentFileDidChange(self.currentFile ?? self.currentWorkingDirectory,
-																								inWorkingDirectory: self.currentWorkingDirectory)
-					}
+					delegate?.currentFileDidChange(currentWorkingDirectory,
+																				 inWorkingDirectory: currentWorkingDirectory)
 				}
 			}
-			logger.debug("Shell reports current file \(self.currentFile?.path ?? "?"), cwd \(self.currentWorkingDirectory?.path ?? "?")")
+			logger.debug("Shell reports cwd \(self.currentWorkingDirectory?.path ?? "?")")
 
 		case "File":
 			// TODO: We could support displaying file download progress, but SwiftTerm just gives us the
@@ -113,7 +112,7 @@ extension TerminalController {
 
 	public func uploadFile(url: URL) {
 		// TODO: Tar + gzip up the file(s)!
-		terminalQueue.async {
+		DispatchQueue.main.async {
 			guard let data = try? Data(contentsOf: url) else {
 				self.cancelUploadRequest()
 				return
@@ -132,9 +131,7 @@ extension TerminalController {
 	}
 
 	public func cancelUploadRequest() {
-		terminalQueue.async {
-			self.write(Self.abortFileUploadMarker)
-		}
+		write(Self.abortFileUploadMarker)
 	}
 
 }

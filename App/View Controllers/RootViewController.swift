@@ -181,6 +181,7 @@ class RootViewController: UIViewController {
 			return
 		}
 
+		(viewController as? TerminalSplitViewController)?.closeTerminals()
 		viewController.removeFromParent()
 		viewController.view.removeFromSuperview()
 
@@ -210,6 +211,7 @@ class RootViewController: UIViewController {
 
 	@IBAction func removeAllTerminals() {
 		for terminalViewController in terminals {
+			(terminalViewController as? TerminalSplitViewController)?.closeTerminals()
 			terminalViewController.removeFromParent()
 			terminalViewController.view.removeFromSuperview()
 		}

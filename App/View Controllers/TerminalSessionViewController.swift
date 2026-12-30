@@ -22,17 +22,14 @@ class TerminalSessionViewController: BaseTerminalSplitViewControllerChild {
 	override var showsTitleView: Bool {
 		didSet { updateShowsTitleView() }
 	}
-	override var screenSize: ScreenSize? {
-		get { terminalController.screenSize }
-		set { terminalController.screenSize = newValue }
-	}
+
+	private static let horizontalSpacing: CGFloat = isBigDevice ? 3 : 0
+	private static let verticalSpacing: CGFloat = isBigDevice ? 2 : 0
 
 	private var terminalController = TerminalController()
 	private var keyInput = TerminalKeyInput(frame: .zero)
-	private var textView: TerminalHostingView!
+	private var textView: TerminalScreenView { terminalController.view }
 	private var textViewTapGestureRecognizer: UITapGestureRecognizer!
-
-	private var state = TerminalState()
 
 	private var hudState = HUDViewState()
 	private var hudView: UIHostingView<AnyView>!
@@ -69,7 +66,6 @@ class TerminalSessionViewController: BaseTerminalSplitViewControllerChild {
 		title = .localize("TERMINAL", comment: "Generic title displayed before the terminal sets a proper title.")
 
 		preferencesUpdated()
-		textView = TerminalHostingView(state: state)
 
 		textViewTapGestureRecognizer = UITapGestureRecognizer(target: self, action: #selector(self.handleTextViewTap(_:)))
 		textViewTapGestureRecognizer.delegate = self
@@ -80,6 +76,7 @@ class TerminalSessionViewController: BaseTerminalSplitViewControllerChild {
 		keyInput.textView = textView
 		keyInput.terminalInputDelegate = terminalController
 		view.addSubview(keyInput)
+		textView.inputResponder = keyInput
 	}
 
 	override func viewDidLoad() {
@@ -192,27 +189,21 @@ class TerminalSessionViewController: BaseTerminalSplitViewControllerChild {
 			return
 		}
 
-		// Determine the screen size based on the font size
-		var layoutSize = textView.safeAreaLayoutGuide.layoutFrame.size
-		layoutSize.width -= TerminalView.horizontalSpacing * 2
-		layoutSize.height -= TerminalView.verticalSpacing * 2
-
-		if layoutSize.width < 0 || layoutSize.height < 0 {
+		var frame = view.safeAreaLayoutGuide.layoutFrame
+			.insetBy(dx: Self.horizontalSpacing, dy: Self.verticalSpacing)
+		if frame.isNull || frame.width < 0 || frame.height < 0 {
 			// Not laid out yet. We’ll be called again when we are.
 			return
 		}
 
-		let glyphSize = terminalController.fontMetrics.boundingBox
-		if glyphSize.width == 0 || glyphSize.height == 0 {
-			fatalError("Failed to get glyph size")
+		// The view fits as many rows and columns into its frame as it can. Don’t let it end between two
+		// rows, or part of the oldest one would show.
+		let rowHeight = textView.cellPixelSize.height / UIScreen.main.scale
+		if rowHeight > 0 && frame.height > rowHeight {
+			frame.size.height = floor(frame.height / rowHeight + 0.001) * rowHeight
 		}
-
-		let newSize = ScreenSize(cols: UInt16(layoutSize.width / glyphSize.width),
-														 rows: UInt16(layoutSize.height / glyphSize.height.rounded(.up)),
-														 cellSize: glyphSize)
-		if screenSize != newSize {
-			screenSize = newSize
-			delegate?.terminal(viewController: self, screenSizeDidChange: newSize)
+		if textView.frame != frame {
+			textView.frame = frame
 		}
 	}
 
@@ -221,7 +212,9 @@ class TerminalSessionViewController: BaseTerminalSplitViewControllerChild {
 	}
 
 	private func updateIsSplitViewResizing() {
-		state.isSplitViewResizing = isSplitViewResizing
+		UIView.animate(withDuration: 0.1) {
+			self.textView.alpha = self.isSplitViewResizing ? 0.6 : 1
+		}
 
 		if !isSplitViewResizing {
 			updateScreenSize()
@@ -235,8 +228,8 @@ class TerminalSessionViewController: BaseTerminalSplitViewControllerChild {
 	// MARK: - Gestures
 
 	@objc private func handleTextViewTap(_ gestureRecognizer: UITapGestureRecognizer) {
-		if gestureRecognizer.state == .ended && !keyInput.isFirstResponder {
-			keyInput.becomeFirstResponder()
+		if gestureRecognizer.state == .ended {
+			// The view itself asks for the keyboard when it’s tapped.
 			delegate?.terminalDidBecomeActive(viewController: self)
 		}
 	}
@@ -256,16 +249,18 @@ class TerminalSessionViewController: BaseTerminalSplitViewControllerChild {
 	}
 
 	@objc private func preferencesUpdated() {
-		state.fontMetrics = terminalController.fontMetrics
-		state.colorMap = terminalController.colorMap
+		view.backgroundColor = Preferences.shared.colorMap.background
+		// The size of a character may have changed.
+		view.setNeedsLayout()
 	}
 
 }
 
 extension TerminalSessionViewController: TerminalControllerDelegate {
 
-	func refresh(lines: inout [AnyView]) {
-		state.lines = lines
+	func screenSizeDidChange(_ screenSize: ScreenSize) {
+		self.screenSize = screenSize
+		delegate?.terminal(viewController: self, screenSizeDidChange: screenSize)
 	}
 
 	func activateBell() {
@@ -334,12 +329,11 @@ extension TerminalSessionViewController: TerminalControllerDelegate {
 
 extension TerminalSessionViewController: UIGestureRecognizerDelegate {
 
-	func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-		// This allows the tap-to-activate-keyboard gesture to work without conflicting with UIKit’s
-		// internal text view/scroll view gestures… as much as we can avoid conflicting, at least.
-		return gestureRecognizer == textViewTapGestureRecognizer
-			&& (!(otherGestureRecognizer is UITapGestureRecognizer) || keyInput.isFirstResponder)
+	func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+		// We only want to know about taps. The terminal view decides what they do.
+		return true
 	}
+
 }
 
 extension TerminalSessionViewController: UIDocumentPickerDelegate {

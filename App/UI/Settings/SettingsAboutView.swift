@@ -21,30 +21,25 @@ struct SettingsAboutView: View {
 	@State private var showingShare = false
 
 	var body: some View {
-		var supportURL = URLComponents(string: "mailto:support@hbang.ws")!
-		supportURL.queryItems = [
-			URLQueryItem(name: "subject", value: "NewTerm \(version) – Support")
-		]
-
 		let guts = ScrollView {
 			VStack(spacing: 15) {
 				LogoHeaderViewRepresentable()
 					.frame(height: 200)
 					.ignoresSafeArea()
 
-				Text("NewTerm \(version)")
+				Text("NewTerm Kitty \(version)")
 					.padding(EdgeInsets(top: 15, leading: 15, bottom: 15, trailing: 15))
 					.font(.system(size: 16, weight: .semibold))
 
 				VStack(alignment: .leading, spacing: 15) {
-					Text("This is a beta — thanks for trying it out! If you find any issues, please let us know.")
+					Text("This is an unofficial fork of the NewTerm 3 beta by HASHBANG Productions. It uses a new terminal view that can show images (Kitty graphics protocol). Please report problems to the fork, not to HASHBANG Productions.")
 						.fixedSize(horizontal: false, vertical: true)
 						.padding(EdgeInsets(top: 5, leading: 15, bottom: 5, trailing: 15))
 						.font(.system(size: 14))
 
-					Link(destination: supportURL.url!,
-							 label: { Label(title: { Text("Email Support") },
-															icon: { IconView(icon: Image(systemName: .envelope).resizable(),
+					Link(destination: URL(string: "https://github.com/1pone/NewTerm/issues")!,
+							 label: { Label(title: { Text("Report a Problem") },
+															icon: { IconView(icon: Image(systemName: .exclamationmarkBubble).resizable(),
 																							 backgroundColor: .blue) }) })
 						.buttonStyle(GroupedButtonStyle())
 				}

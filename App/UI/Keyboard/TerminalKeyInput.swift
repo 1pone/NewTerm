@@ -49,10 +49,8 @@ extension ToolbarKey {
 class TerminalKeyInput: TextInputBase {
 
 	weak var terminalInputDelegate: TerminalInputProtocol?
-	weak var textView: UIView! {
+	weak var textView: TerminalScreenView! {
 		didSet {
-			textView.frame = bounds
-			textView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
 			insertSubview(textView, at: 0)
 		}
 	}
@@ -220,6 +218,12 @@ class TerminalKeyInput: TextInputBase {
 			// Only paste if the pasteboard contains a plaintext type
 			return UIPasteboard.general.hasStrings || UIPasteboard.general.hasURLs
 
+		case #selector(self.copy(_:)):
+			return textView.hasActiveSelection
+
+		case #selector(self.select(_:)), #selector(self.selectAll(_:)):
+			return textView.canPerformAction(action, withSender: sender)
+
 		case #selector(self.cut(_:)):
 			// Ensure cut is never allowed
 			return false
@@ -230,12 +234,20 @@ class TerminalKeyInput: TextInputBase {
 	}
 
 	override func copy(_ sender: Any?) {
-//		textView?.copy(sender)
+		textView.copy(sender)
+	}
+
+	override func select(_ sender: Any?) {
+		textView.select(sender)
+	}
+
+	override func selectAll(_ sender: Any?) {
+		textView.selectAll(sender)
 	}
 
 	override func paste(_ sender: Any?) {
 		if let string = UIPasteboard.general.string {
-			terminalInputDelegate!.receiveKeyboardInput(data: string.utf8Array)
+			terminalInputDelegate!.paste(string)
 		}
 	}
 

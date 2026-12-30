@@ -11,6 +11,7 @@ import CoreGraphics
 public struct ScreenSize: Hashable {
 	public var cols: UInt16
 	public var rows: UInt16
+	/// Size of a character in real pixels, not points.
 	public var pixelWidth: UInt16
 	public var pixelHeight: UInt16
 

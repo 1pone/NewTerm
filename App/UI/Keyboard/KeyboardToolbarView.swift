@@ -322,7 +322,11 @@ struct KeyboardToolbarView: View {
 		ZStack(alignment: .bottom) {
 			Color.black
 				.frame(height: 0)
-				.captureSize(in: $outerSize)
+				.background(GeometryReader { proxy in
+					Color.clear
+						.onAppear { outerSize = proxy.size }
+						.onChange(of: proxy.size) { outerSize = $0 }
+				})
 
 			VStack(spacing: 0) {
 				ForEach(toolbars, id: \.self) { toolbar in

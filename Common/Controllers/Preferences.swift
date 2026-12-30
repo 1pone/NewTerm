@@ -51,6 +51,8 @@ public class Preferences: NSObject, ObservableObject {
 
 		fontMetricsChanged()
 		colorMapChanged()
+
+		NotificationCenter.default.addObserver(self, selector: #selector(self.userDefaultsDidChange), name: UserDefaults.didChangeNotification, object: nil)
 	}
 
 	@AppStorage("fontName")
@@ -175,14 +177,33 @@ public class Preferences: NSObject, ObservableObject {
 
 	// MARK: - Handlers
 
+	/// The settings write to user defaults through bindings, which don’t call didSet of the properties.
+	@objc private func userDefaultsDidChange() {
+		DispatchQueue.main.async {
+			if self.appliedFont != self.fontKey {
+				self.fontMetricsChanged()
+			}
+			if self.appliedTheme != self.themeName {
+				self.colorMapChanged()
+			}
+			NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
+		}
+	}
+
+	private var appliedFont = ""
+	private var appliedTheme = ""
+	private var fontKey: String { "\(fontName) \(fontSize)" }
+
 	private func fontMetricsChanged() {
 		let font = AppFont.predefined[fontName] ?? AppFont()
+		appliedFont = fontKey
 		objectWillChange.send()
 		fontMetrics = FontMetrics(font: font, fontSize: CGFloat(fontSize))
 	}
 
 	private func colorMapChanged() {
 		let theme = AppTheme.predefined[themeName] ?? AppTheme()
+		appliedTheme = themeName
 		objectWillChange.send()
 		colorMap = ColorMap(theme: theme)
 	}

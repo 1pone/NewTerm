@@ -47,7 +47,9 @@ enum SubProcessIOError: Error {
 
 protocol SubProcessDelegate: AnyObject {
 	func subProcessDidConnect()
-	func subProcess(didReceiveData data: [UTF8Char])
+	/// Called on a background thread. Not returning yet slows down the process, which is wanted when it
+	/// sends data faster than it can be handled.
+	func subProcess(didReceiveData data: ArraySlice<UTF8Char>)
 	func subProcess(didDisconnectWithError error: Error?)
 	func subProcess(didReceiveError error: Error)
 }
@@ -58,7 +60,7 @@ class SubProcess {
 
 	private static let loginIsShell: Bool = {
 		#if targetEnvironment(simulator)
-		true
+		false
 		#else
 		// TODO: Temporary workaround for XinaA15
 		(try? URL(fileURLWithPath: "/var/Liy/xina").checkResourceIsReachable()) == true
@@ -67,7 +69,10 @@ class SubProcess {
 
 	private static let login: String = {
 		#if targetEnvironment(simulator)
-		return "/bin/zsh"
+		// There’s no login(1), but the helper is enough to get a working tty.
+		// Installing apps to Simulator makes all but the main executable non-executable.
+		chmod(loginHelper, 0o755)
+		return loginHelper
 		#elseif targetEnvironment(macCatalyst)
 		return "/usr/bin/login"
 		#else
@@ -75,14 +80,14 @@ class SubProcess {
 		if loginIsShell {
 			return "/var/jb/bin/zsh"
 		}
-		return ["/var/jb/usr/bin/login", "/usr/bin/login"]
+		return [JailbreakRoot.realPath("/usr/bin/login"), "/usr/bin/login"]
 			.first { (try? URL(fileURLWithPath: $0).checkResourceIsReachable()) == true } ?? "/usr/bin/login"
 		#endif
 	}()
 
 	private static var loginArgv: [String] {
 		#if targetEnvironment(simulator)
-		return ["zsh", "--login", "-i"]
+		return ["-NewTermLoginHelper"]
 		#else
 		// TODO: Temporary workaround for XinaA15
 		if loginIsShell {
@@ -93,7 +98,7 @@ class SubProcess {
 		// handle passing the -q (force hush login) flag. iTerm2 does this, so I guess it’s fine?
 		let hushLoginURL = URL(fileURLWithPath: homeDirectory)/".hushlogin"
 		let hushLogin = (try? hushLoginURL.checkResourceIsReachable()) == true
-		return ["login", "-fp\(hushLogin ? "q" : "")", NSUserName(), loginHelper]
+		return ["login", "-fp\(hushLogin ? "q" : "")", NSUserName(), JailbreakRoot.shellPath(loginHelper)]
 		#endif
 	}
 
@@ -104,29 +109,29 @@ class SubProcess {
 		"LC_TERMINAL=NewTerm"
 	]
 
-	private static var userPasswd: passwd? {
-		let length = sysconf(_SC_GETPW_R_SIZE_MAX)
-		let buffer = malloc(length)
-		defer { buffer?.deallocate() }
-
+	private static let userPasswd: (home: String, shell: String)? = {
+		var buffer = [CChar](repeating: 0, count: max(sysconf(_SC_GETPW_R_SIZE_MAX), 4096))
 		var pwd = passwd()
-		var result: UnsafeMutablePointer<passwd>? = UnsafeMutablePointer<passwd>.allocate(capacity: 1)
-		guard ie_getpwuid_r(getuid(), &pwd, buffer, length, &result) == 0 else {
+		var result: UnsafeMutablePointer<passwd>?
+		guard ie_getpwuid_r(getuid(), &pwd, &buffer, buffer.count, &result) == 0, result != nil else {
 			return nil
 		}
-		return pwd
-	}
+		return (String(cString: pwd.pw_dir), String(cString: pwd.pw_shell))
+	}()
 
 	private static var shell: String {
-		if let result = userPasswd?.pw_shell {
-			return String(cString: result)
-		}
-		return "/bin/bash"
+		#if targetEnvironment(simulator)
+		return "/bin/zsh"
+		#else
+		let candidates = [JailbreakRoot.passwd?.shell, userPasswd?.shell].compactMap { $0 }
+			+ ["/usr/bin/zsh", "/usr/bin/bash", "/usr/bin/fish"].map(JailbreakRoot.realPath)
+		return candidates.first { access($0, X_OK) == 0 } ?? "/bin/bash"
+		#endif
 	}
 
 	private static var homeDirectory: String {
-		if let result = userPasswd?.pw_dir {
-			return String(cString: result)
+		if let home = JailbreakRoot.passwd?.home ?? userPasswd?.home {
+			return home
 		}
 		return NSHomeDirectory()
 	}
@@ -136,8 +141,12 @@ class SubProcess {
 	private var childPID: pid_t?
 	private var fileDescriptor: Int32?
 
+	/// Writing can block for as long as the process does not read, so it gets its own queue. The pty is
+	/// closed on this queue too, so that it is never closed during a write.
+	private let writeQueue = DispatchQueue(label: "ws.hbang.Terminal.write-queue", qos: .userInteractive)
 	private let queue = DispatchQueue(label: "ws.hbang.Terminal.io-queue")
-	private var readSource: DispatchSourceRead?
+	private var reader: PTYReader?
+	private var isStopping = false
 	private var signalSource: DispatchSourceProcess?
 
 	private let logger = Logger(subsystem: "ws.hbang.Terminal", category: "SubProcess")
@@ -162,6 +171,9 @@ class SubProcess {
 		}
 
 		fileDescriptor = fds.primary
+		_ = fcntl(fds.primary, F_SETFL, fcntl(fds.primary, F_GETFL) | O_NONBLOCK)
+		// Without this, processes started for later tabs would keep this pty open.
+		_ = fcntl(fds.primary, F_SETFD, FD_CLOEXEC)
 
 		var actions: posix_spawn_file_actions_t!
 		posix_spawn_file_actions_init(&actions)
@@ -181,7 +193,7 @@ class SubProcess {
 		}
 		let envp = (ProcessInfo.processInfo.environment.map { "\($0)=\($1)" } + Self.baseEnvp + [
 			"LANG=\(localeCode)"
-		]).cStringArray
+		] + JailbreakRoot.environment).cStringArray
 
 		defer {
 			argv.deallocate()
@@ -202,16 +214,30 @@ class SubProcess {
 		childPID = pid
 
 		// Go ahead and plug a file handle into the child tty.
-		readSource = DispatchSource.makeReadSource(fileDescriptor: fileDescriptor!, queue: queue)
-		readSource?.setEventHandler { [weak self] in
-			self?.handleRead()
-		}
+		let reader = PTYReader(fileDescriptor: fds.primary)
+		self.reader = reader
+		reader.start(onData: { [weak self] data in
+			self?.delegate?.subProcess(didReceiveData: data)
+		}, onEnd: { [weak self, writeQueue] in
+			// This can happen if the user exits the terminal by typing `exit` or ^D, or if there’s a
+			// catastrophic failure (e.g. /bin/login is broken).
+			writeQueue.async {
+				self?.fileDescriptor = nil
+				close(fds.primary)
+			}
+			self?.queue.async {
+				try? self?.stop()
+			}
+		})
 		signalSource = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: queue)
 		signalSource?.setEventHandler { [weak self] in
-			try? self?.stop()
+			// Usually the pty ends by itself once everything the process has written was read. It does not
+			// if a background process still has it open.
+			self?.queue.asyncAfter(deadline: .now() + 0.25) {
+				try? self?.stop()
+			}
 		}
 
-		readSource?.activate()
 		signalSource?.activate()
 		delegate!.subProcessDidConnect()
 	}
@@ -231,68 +257,42 @@ class SubProcess {
 			logger.debug("Process stopped with exit code: \(WEXITSTATUS(status))")
 		}
 
-		if let fileDescriptor = fileDescriptor {
-			close(fileDescriptor)
-		}
-
 		self.childPID = nil
-		fileDescriptor = nil
-		readSource?.cancel()
-		readSource = nil
+		// The descriptor is closed when the reader has finished with it.
+		isStopping = true
+		reader?.stop()
+		reader = nil
 		signalSource?.cancel()
 		signalSource = nil
 
 		if !fromError {
 			// nil error means disconnected due to user request
-			DispatchQueue.main.async {
-				self.delegate?.subProcess(didDisconnectWithError: nil)
-			}
+			delegate?.subProcess(didDisconnectWithError: nil)
 		}
-	}
-
-	private func handleRead() {
-		guard let fileDescriptor = fileDescriptor else {
-			return
-		}
-
-		let buffer = UnsafeMutableRawPointer.allocate(byteCount: Int(BUFSIZ), alignment: MemoryLayout<CChar>.alignment)
-		let bytesRead = read(fileDescriptor, buffer, Int(BUFSIZ))
-		switch bytesRead {
-		case -1:
-			let code = errno
-			switch code {
-			case EAGAIN, EINTR:
-				// Ignore, we’ll be called again when the source is ready.
-				break
-
-			default:
-				// Something is wrong.
-				DispatchQueue.main.async {
-					self.delegate?.subProcess(didDisconnectWithError: SubProcessIOError.readFailed(errno: code))
-				}
-			}
-
-		case 0:
-			// Zero-length data is an indicator of EOF. This can happen if the user exits the terminal by
-			// typing `exit` or ^D, or if there’s a catastrophic failure (e.g. /bin/login is broken).
-			try? stop(fromError: false)
-
-		default:
-			// Read from output and notify delegate.
-			let bytes = buffer.bindMemory(to: UTF8Char.self, capacity: bytesRead)
-			let data = Array(UnsafeBufferPointer(start: bytes, count: bytesRead))
-			delegate?.subProcess(didReceiveData: data)
-		}
-		buffer.deallocate()
 	}
 
 	func write(data: [UTF8Char]) {
-		queue.async {
+		writeQueue.async {
 			guard let fileDescriptor = self.fileDescriptor else {
 				return
 			}
-			_ = data.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
-				Darwin.write(fileDescriptor, buffer.baseAddress!, buffer.count)
+			data.withUnsafeBytes { buffer in
+				var offset = 0
+				while offset < buffer.count && !self.isStopping {
+					let count = Darwin.write(fileDescriptor, buffer.baseAddress! + offset, buffer.count - offset)
+					if count > 0 {
+						offset += count
+					} else if count < 0 && errno == EAGAIN {
+						// The process is not reading right now. Wait, but notice when it or this tab is gone.
+						var poll = pollfd(fd: fileDescriptor, events: Int16(POLLOUT), revents: 0)
+						_ = Darwin.poll(&poll, 1, 100)
+						if poll.revents & Int16(POLLHUP | POLLERR | POLLNVAL) != 0 {
+							return
+						}
+					} else if !(count < 0 && errno == EINTR) {
+						return
+					}
+				}
 			}
 		}
 	}
@@ -315,7 +315,7 @@ class SubProcess {
 			if let languageCode = locale.languageCode,
 				 let regionCode = locale.regionCode {
 				let identifier = "\(languageCode)_\(regionCode).UTF-8"
-				let url = URL(fileURLWithPath: "/usr/share/locale")/identifier
+				let url = URL(fileURLWithPath: JailbreakRoot.realPath("/usr/share/locale"))/identifier
 				if (try? url.checkResourceIsReachable()) == true {
 					return identifier
 				}
